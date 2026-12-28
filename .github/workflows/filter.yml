@@ -2,7 +2,7 @@ name: Filter keys by region
 
 on:
   schedule:
-    - cron: '10 0 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -13,55 +13,81 @@ jobs:
 
       - name: Download and filter
         run: |
-          curl -s "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt" | \
-          python3 -c "
-          import sys, urllib.parse
+          python3 - <<'PY'
+          import os, re, sys, urllib.request
           from collections import defaultdict
+          from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-          RU_PROVIDERS = ['VK', 'Yandex', 'Timeweb']
+          # Порядок важен: при нехватке мест первым идёт zieng2
+          SOURCES = [
+              'https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt',
+              'https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt',
+          ]
+          # Можно подменить источники для локальной проверки
+          SOURCES = os.environ.get('SOURCES', '').split() or SOURCES
+
+          RU_PROVIDERS = ['VK', 'Yandex', 'Timeweb', 'Russia']
           RU_PER_PROVIDER = 2
+          PER_COUNTRY = 5
 
-          by_country = defaultdict(list)
-          ru_by_provider = defaultdict(list)
+          def server_id(link):
+              # Ключи, которые отличаются только fp или названием, это один сервер
+              p = urlsplit(link)
+              q = dict(parse_qsl(p.query))
+              return (p.netloc.lower(), q.get('pbk'), q.get('sid'), q.get('path'), q.get('sni'))
 
-          for line in sys.stdin:
-              line = line.strip()
-              if not line or '#' not in line:
+          def label(link):
+              name = unquote(link.split('#', 1)[1])
+              name = re.split(r'—|\[\*', name)[0]
+              return ' '.join(name.replace('|', ' ').split())
+
+          seen = set()
+          ru = defaultdict(list)
+          countries = defaultdict(list)
+
+          for url in SOURCES:
+              try:
+                  text = urllib.request.urlopen(url, timeout=30).read().decode('utf-8')
+              except Exception as e:
+                  print(f'::warning::Источник недоступен: {url} ({e})')
                   continue
-              fragment = urllib.parse.unquote(line.split('#', 1)[1])
-              parts = fragment.split('—')
-              if len(parts) < 2:
-                  continue
-              group = parts[0].strip()  # например '🇷🇺 VK' или '🇩🇪 Germany'
-              words = group.split()
-              flag = words[0]           # эмодзи флага
-              provider = ' '.join(words[1:]) if len(words) > 1 else ''
+              before = len(seen)
+              for line in text.splitlines():
+                  line = line.strip()
+                  if not line.startswith('vless://') or '#' not in line:
+                      continue
+                  name = label(line)
+                  sid = server_id(line)
+                  if not name or sid in seen:
+                      continue
+                  seen.add(sid)
+                  if name.startswith('🇷🇺'):
+                      for p in RU_PROVIDERS:
+                          if p.lower() in name.lower():
+                              ru[p].append((name, line))
+                              break
+                  else:
+                      countries[name.split()[0]].append((name, line))
+              print(f'{url}: {len(seen) - before} новых серверов')
 
-              if flag == '🇷🇺':
-                  for p in RU_PROVIDERS:
-                      if p.lower() in provider.lower():
-                          ru_by_provider[p].append(line)
-                          break
-              else:
-                  by_country[flag].append(line)
+          result = [k for p in RU_PROVIDERS for k in ru[p][:RU_PER_PROVIDER]]
+          result += [k for keys in countries.values() for k in keys[:PER_COUNTRY]]
 
-          # RU: по 2 от каждого провайдера
-          for p in RU_PROVIDERS:
-              for key in ru_by_provider[p][:RU_PER_PROVIDER]:
-                  print(key)
+          # Пустой список не публикуем, остаётся прошлый
+          if not result:
+              sys.exit('Не найдено ни одного ключа, filtered.txt не тронут')
 
-          # Остальные страны: по 5
-          for flag, keys in by_country.items():
-              for key in keys[:5]:
-                  print(key)
-          " > filtered.txt
-          echo "Done: $(wc -l < filtered.txt) lines"
+          with open('filtered.txt', 'w', encoding='utf-8') as f:
+              for n, (name, line) in enumerate(result, 1):
+                  f.write(line.split('#', 1)[0] + '#' + quote(f'{name} — #{n}') + '\n')
+          print(f'Done: {len(result)} keys')
+          PY
 
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add filtered.txt
-          git diff --cached --quiet || git commit -m "Update $(date -u '+%Y-%m-%d')"
+          git diff --cached --quiet || git commit -m "Update $(date -u '+%Y-%m-%d %H:%M')"
           git pull --rebase
           git push
